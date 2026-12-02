@@ -7,9 +7,14 @@
 ################################################################
 
 import xml.etree.ElementTree as ET
+
 from transformation import transformation
 import numpy as np
-import math
+
+
+def trace_order(trace_id):
+    """Sort numeric trace identifiers by value and named identifiers by text."""
+    return (0, int(trace_id), trace_id) if trace_id.isdecimal() else (1, 0, trace_id)
 
 class Segment(object):
     """Class to reprsent a Segment compound of strokes (id) with an id and label."""
@@ -66,15 +71,14 @@ class Inkml(object):
         for info in root.findall('ns:annotation', namespaces=Inkml.NS):
             if 'type' in info.attrib:
                 if info.attrib['type'] == 'truth':
-                    self.truth = info.text.strip()
+                    self.truth = (info.text or '').strip()
                 if info.attrib['type'] == 'UI':
-                    self.UI = info.text.strip()
+                    self.UI = (info.text or '').strip()
         for strk in root.findall('ns:trace', namespaces=Inkml.NS):
             self.strokes[strk.attrib['id']] = strk.text.strip()
             self.strkOrder.append(strk.attrib['id'])
         segments = root.find('ns:traceGroup', namespaces=Inkml.NS)
         if segments is None or len(segments) == 0:
-            print("No segmentation info")
             return
         for seg in (segments.iterfind('ns:traceGroup', namespaces=Inkml.NS)):
             id = seg.attrib[self.fixNS('xml', 'id')]
@@ -85,23 +89,8 @@ class Inkml(object):
             self.segments[id] = Segment(id, label, strkList)
 
     def getInkML(self, file):
-        """write the ink to an inkml file (strokes, segments, labels)"""
-        outputfile = open(file, 'w')
-        outputfile.write(
-            "<ink xmlns=\"http://www.w3.org/2003/InkML\">\n<traceFormat>\n<channel name=\"X\" type=\"decimal\"/>\n<channel name=\"Y\" type=\"decimal\"/>\n</traceFormat>")
-        outputfile.write("<annotation type=\"truth\">" + self.truth + "</annotation>\n")
-        outputfile.write("<annotation type=\"UI\">" + self.UI + "</annotation>\n")
-        for id in sorted(self.strokes.keys(), key=lambda x: float(x)):
-            outputfile.write("<trace id=\"" + id + "\">\n" + self.strokes[id] + "\n</trace>\n")
-        outputfile.write("<traceGroup>\n")
-        for (id, s) in self.segments.items():
-            outputfile.write("\t<traceGroup xml:id=\"" + id + "\">\n")
-            outputfile.write("\t\t<annotation type=\"truth\">" + s.label + "</annotation>\n")
-            for t in s.strId:
-                outputfile.write("\t\t<traceView traceDataRef=\"" + t + "\"/>\n")
-            outputfile.write("\t</traceGroup>\n")
-        outputfile.write("</traceGroup>\n</ink>")
-        outputfile.close()
+        """Write strokes, segmentation, and ground truth as UTF-8 InkML."""
+        self._write(file, withseg=True, with_truth=True)
 
     def isRightSeg(self, seg):
         """return true is the set seg is an existing segmentation"""
@@ -111,92 +100,85 @@ class Inkml(object):
         return False
 
     def getInkMLwithoutGT(self, withseg, file):
-        """write the ink to an inkml file (strokes, segments, labels)"""
-        outputfile = open(file, 'w')
-        outputfile.write(
-            "<ink xmlns=\"http://www.w3.org/2003/InkML\">\n<traceFormat>\n<channel name=\"X\" type=\"decimal\"/>\n<channel name=\"Y\" type=\"decimal\"/>\n</traceFormat>")
-        outputfile.write("<annotation type=\"UI\">" + self.UI + "</annotation>\n")
-        for id in sorted(self.strokes.keys(), key=lambda x: float(x)):
-            outputfile.write("<trace id=\"" + id + "\">\n" + self.strokes[id] + "\n</trace>\n")
+        """Write strokes and optional segmentation without expression truth."""
+        self._write(file, withseg=withseg, with_truth=False)
+
+    def _write(self, file, *, withseg, with_truth):
+        ink = ET.Element('ink', xmlns=self.NS['ns'])
+        trace_format = ET.SubElement(ink, 'traceFormat')
+        for axis in ('X', 'Y'):
+            ET.SubElement(trace_format, 'channel', name=axis, type='decimal')
+        if with_truth:
+            ET.SubElement(ink, 'annotation', type='truth').text = self.truth
+        ET.SubElement(ink, 'annotation', type='UI').text = self.UI
+        for trace_id in sorted(self.strokes, key=trace_order):
+            ET.SubElement(ink, 'trace', id=trace_id).text = self.strokes[trace_id]
         if withseg:
-            outputfile.write("<traceGroup>\n")
-            for id in sorted(self.segments.keys(), key=lambda x: float(x) if x.isdigit() else x):
-                outputfile.write("\t<traceGroup xml:id=\"" + id + "\">\n")
-                outputfile.write("\t\t<annotation type=\"truth\">" + self.segments[id].label + "</annotation>\n")
-                for t in sorted(self.segments[id].strId, key=lambda x: float(x) if x.isdigit() else x):
-                    outputfile.write("\t\t<traceView traceDataRef=\"" + t + "\"/>\n")
-                outputfile.write("\t</traceGroup>\n")
-            outputfile.write("</traceGroup>")
-        outputfile.write("</ink>")
-        outputfile.close()
+            container = ET.SubElement(ink, 'traceGroup')
+            for segment_id, segment in self.segments.items():
+                group = ET.SubElement(container, 'traceGroup', {'xml:id': segment_id})
+                ET.SubElement(group, 'annotation', type='truth').text = segment.label
+                for trace_id in sorted(segment.strId, key=trace_order):
+                    ET.SubElement(group, 'traceView', traceDataRef=trace_id)
+        ET.indent(ink, space='  ')
+        ET.ElementTree(ink).write(file, encoding='utf-8', xml_declaration=True)
 
-    # filter storkes by selected ids
+    def select(self, ids):
+        """Copy the specified strokes and their surviving segment references."""
+        selection = Inkml()
+        selection.fileName = self.fileName
+        selection.truth = self.truth
+        selection.UI = self.UI
+        selection.strokes = self.strokes
+        selection.segments = self.segments
+        selection.filter_strokes(ids, self.truth)
+        return selection
+
     def filter_strokes(self, ids, new_truth):
-        # assign new truth
+        ids = set(ids)
         self.truth = new_truth
+        self.strokes = {trace_id: data for trace_id, data in self.strokes.items() if trace_id in ids}
+        self.strkOrder = list(self.strokes)
+        self.segments = {
+            segment_id: Segment(segment_id, segment.label, retained)
+            for segment_id, segment in self.segments.items()
+            if (retained := segment.strId & self.strokes.keys())
+        }
 
-        # remove unused ids
-        _strokes = {}
-        for id in sorted(self.strokes.keys(), key=lambda x: float(x)):
-            if id in ids:
-                # outputfile.write("<trace id=\""+id+"\">\n"+self.strokes[id]+"\n</trace>\n")
-                _strokes[id] = self.strokes[id]
+    @staticmethod
+    def _read_points(stroke):
+        x_points, y_points = [], []
+        # Keep the original coordinate convention and decimal normalization.
+        decimal = '.' in stroke
+        for point in stroke.split(','):
+            y, x, *_ = point.split()
+            x_points.append(int(float(x) * 100000) if decimal else int(x))
+            y_points.append(int(float(y) * 100000) if decimal else int(y))
+        return x_points, y_points
 
-        self.strokes = _strokes
-
-        # remove unused segment
-        _new_segments = {}
-        for _seg_name in self.segments:
-            _seg = self.segments[_seg_name]
-            _str_id = list(_seg.strId)[0]
-            if _str_id in ids and _seg not in _new_segments:
-                _new_segments[_seg_name] = _seg
-        self.segments = _new_segments
-
-        pass
-
-    # stroke ids data from string to number
     def parse_stroke_data(self, selected_ids):
+        ids = set(selected_ids)
+        if not ids:
+            raise ValueError('At least one trace is required to compute a bounding box')
+        missing = ids - self.strokes.keys()
+        if missing:
+            raise ValueError(f'InkML is missing trace IDs: {", ".join(sorted(missing))}')
+
         self.strokes_num = {}
+        all_x, all_y = [], []
+        for trace_id in self.strokes:
+            if trace_id in ids:
+                x_points, y_points = self._read_points(self.strokes[trace_id])
+                self.strokes_num[trace_id] = {'x_points': x_points, 'y_points': y_points}
+                all_x.extend(x_points)
+                all_y.extend(y_points)
 
-        _x_pts = []
-        _y_pts = []
-        for _id in self.strokes.keys():
-            if _id in selected_ids:
-                _x_points = []
-                _y_points = []
-                # get real id
-                _s_data = self.strokes[_id]
-                _s_cords = _s_data.split(",")
-                for _cord in _s_cords:
-                    _term = _cord.split()
-                    if "." in _s_data:
-                        _x_points.append(int(float(_term[1])*100000))
-                        _y_points.append(int(float(_term[0])*100000))
-                    else:
-                        _x_points.append(int(_term[1]))
-                        _y_points.append(int(_term[0]))
-                _x_pts = _x_pts + _x_points
-                _y_pts = _y_pts + _y_points
-                self.strokes_num[_id] = {
-                    "x_points": _x_points,
-                    "y_points": _y_points
-                }
-
-        # calculate center of x, y
-        self.x_mean = np.mean(_x_pts)
-        self.y_mean = np.mean(_y_pts)
-
-        try:
-            self.x_min = np.min(_x_pts)
-            self.y_max = np.max(_y_pts)
-        except:
-            print("here")
-
-        x_max = np.max(_x_pts)
-        y_min = np.min(_y_pts)
-        self.width = x_max - self.x_min
-        self.height = self.y_max - y_min
+        self.x_mean = np.mean(all_x)
+        self.y_mean = np.mean(all_y)
+        self.x_min = min(all_x)
+        self.y_max = max(all_y)
+        self.width = max(all_x) - self.x_min
+        self.height = self.y_max - min(all_y)
 
     # stroke data number to string
     def update_stroke_data(self, selected_ids):
@@ -214,18 +196,8 @@ class Inkml(object):
         # strokke data string to number
         self.parse_stroke_data(selected_ids)
 
-        min = [100000, 10000]
-        # find min cord
-        for _id in self.strokes.keys():
-            if _id in selected_ids:
-                _min_x = np.min(self.strokes_num[_id]["x_points"])
-                _min_y = np.min(self.strokes_num[_id]["y_points"])
-
-                if _min_x < min[0]:
-                    min[0] = _min_x
-
-                if _min_y < min[1]:
-                    min[1] = _min_y
+        min_x = self.x_min
+        min_y = self.y_max - self.height
 
         # transformation
         _new_stroke_num = {}
@@ -236,8 +208,8 @@ class Inkml(object):
                                                       y_points=self.strokes_num[_id]["y_points"],
                                                       angle_factor=0,
                                                       scale_factor=1,
-                                                      translate_x_factor=padd - min[0],
-                                                      translate_y_factor=padd - min[1],
+                                                      translate_x_factor=padd - min_x,
+                                                      translate_y_factor=padd - min_y,
                                                       center_x=self.x_mean,
                                                       center_y=self.y_mean)
 
@@ -295,104 +267,42 @@ class Inkml(object):
         return self.x_min, self.y_max - self.height, self.width, self.height
 
     def get_sid_segid(self):
-        # add segments
-        max_seg = 0
-        max_stroke = 0
-        for _seg_name in self.segments:
-            if ":" in _seg_name:
-                max_seg = int(_seg_name.split(":")[-2])
-            elif int(_seg_name) > max_seg:
-                max_seg = int(_seg_name)
-        for _st_name in self.strokes:
-            if int(_st_name) > max_stroke:
-                max_stroke = int(_st_name)
-        return max_stroke, max_seg
+        max_trace = max((int(key) for key in self.strokes if key.isdecimal()), default=0)
+        max_segment = max((int(key) for key in self.segments if key.isdecimal()), default=0)
+        return max_trace, max_segment
 
     def update_sid_segid(self, max_sid, max_segid):
-        # update strokes
-        map_sid = {}
-        _strokes_names = list(self.strokes.keys())
-        for _st_name in _strokes_names:
-            max_sid += 1
-            _new_sid = "%d"%max_sid
-            if _st_name == _new_sid:
-                max_sid += 1
-                _new_sid = "%d" % max_sid
-            map_sid[_st_name] = _new_sid
-            self.strokes[_new_sid] = self.strokes[_st_name]
-            del self.strokes[_st_name]
-
-        # update segments
-        _segment_names = list(self.segments.keys())
-        for _seg_name in _segment_names:
-            max_segid += 1
-            # update stroke id
-            _new_strId = set([map_sid[ii] for ii in self.segments[_seg_name].strId if ii in map_sid] )
-            self.segments[_seg_name].strId = _new_strId
-
-            # update segment id
-            _new_segid = "%d" % max_segid
-            self.segments[_new_segid] = self.segments[_seg_name]
-            del self.segments[_seg_name]
-
-        return map_sid
+        """Renumber traces and segments together without overwriting donor IDs."""
+        id_map = {
+            trace_id: str(index)
+            for index, trace_id in enumerate(sorted(self.strokes, key=trace_order), max_sid + 1)
+        }
+        segments = {}
+        for index, segment in enumerate(self.segments.values(), max_segid + 1):
+            references = segment.strId & id_map.keys()
+            if references:
+                segment_id = str(index)
+                segments[segment_id] = Segment(
+                    segment_id, segment.label, {id_map[reference] for reference in references}
+                )
+        self.strokes = {new_id: self.strokes[old_id] for old_id, new_id in id_map.items()}
+        self.strkOrder = list(self.strokes)
+        self.segments = segments
+        return id_map
 
     def swap_ink_object(self, ori_ids, new_ink_objs, new_gt):
-        # assign new truth
-        self.truth = new_gt
-
-        # remove selected origin ids
-        _strokes = {}
-        for id in sorted(self.strokes.keys(), key=lambda x: float(x)):
-            if id not in ori_ids:
-                _strokes[id] = self.strokes[id]
-        self.strokes = _strokes
-
-        # remove selected origin segment
-        _new_segments = {}
-        for _seg_name in self.segments:
-            _seg = self.segments[_seg_name]
-            _str_ids = list(_seg.strId)
-            if len(_str_ids):
-                _str_id = _str_ids[0]
-            else:
-                continue
-            if _str_id not in ori_ids and _seg not in _new_segments:
-                _new_segments[_seg_name] = _seg
-        self.segments = _new_segments
-
-        # add new ink obj
-        for _sid in new_ink_objs.strokes:
-            self.strokes[_sid] = new_ink_objs.strokes[_sid]
-        for _seg_id in new_ink_objs.segments:
-            self.segments[_seg_id] = new_ink_objs.segments[_seg_id]
+        self.filter_strokes(self.strokes.keys() - set(ori_ids), new_gt)
+        self.strokes.update(new_ink_objs.strokes)
+        self.segments.update(new_ink_objs.segments)
+        self.strkOrder = list(self.strokes)
 
     def get_stroke_data(self, selected_ids):
-
-        _x_pts = []
-        _y_pts = []
-        for _id in self.strokes.keys():
-            if _id in selected_ids:
-                _x_points = []
-                _y_points = []
-                # get real id
-                _s_data = self.strokes[_id]
-                _s_cords = _s_data.split(",")
-                for _cord in _s_cords:
-                    _term = _cord.split()
-                    if "." in _s_data:
-                        _x_points.append(int(float(_term[1])*100000))
-                        _y_points.append(int(float(_term[0])*100000))
-                    else:
-
-                        _x_points.append(int(_term[1]))
-                        _y_points.append(int(_term[0]))
-
-                # TAKE CARE THIS. -1 for split between strokes
-                _x_points.append(int(-1))
-                _y_points.append(int(-1))
-                _x_pts = _x_pts + _x_points
-                _y_pts = _y_pts + _y_points
-
-        # calculate center of x, y
-        return _x_pts, _y_pts
+        all_x, all_y = [], []
+        for trace_id, data in self.strokes.items():
+            if trace_id in selected_ids:
+                x_points, y_points = self._read_points(data)
+                all_x.extend(x_points)
+                all_y.extend(y_points)
+                all_x.append(-1)
+                all_y.append(-1)
+        return all_x, all_y

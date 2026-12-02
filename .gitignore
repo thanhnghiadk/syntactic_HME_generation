@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.venv/
+/.hme-*/
+/semantic_dataset/
+/hme-smoke/
+/Train_2014/
